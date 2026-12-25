@@ -1,0 +1,23 @@
+#!/system/bin/sh
+export PATH=/system/bin:/system/xbin:/sbin:/vendor/bin
+ROOT=/data/local/debian
+/system/bin/mountpoint -q "$ROOT/proc"    || /system/bin/mount -t proc proc "$ROOT/proc"
+/system/bin/mountpoint -q "$ROOT/sys"     || /system/bin/mount -t sysfs sysfs "$ROOT/sys"
+/system/bin/mountpoint -q "$ROOT/dev"     || /system/bin/mount --bind /dev "$ROOT/dev"
+/system/bin/mountpoint -q "$ROOT/dev/pts" || /system/bin/mount --bind /dev/pts "$ROOT/dev/pts"
+/system/bin/mountpoint -q "$ROOT/sdcard"  || /system/bin/mount --bind /sdcard "$ROOT/sdcard"
+X11DIR=/data/data/com.termux/files/usr/tmp/.X11-unix
+if [ -d "$X11DIR" ]; then
+  /system/bin/mkdir -p "$ROOT/tmp/.X11-unix"
+  /system/bin/grep -Fq " $ROOT/tmp/.X11-unix " /proc/self/mountinfo || /system/bin/mount --bind "$X11DIR" "$ROOT/tmp/.X11-unix"
+fi
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root
+export TERM=xterm-256color
+export TMPDIR=/tmp
+export DISPLAY=:0
+if [ $# -eq 0 ]; then
+  exec /system/bin/chroot "$ROOT" /bin/bash -l
+else
+  exec /system/bin/chroot "$ROOT" /bin/bash -lc "$*"
+fi

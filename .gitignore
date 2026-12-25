@@ -1,0 +1,6 @@
+__pycache__/
+android/.signing/
+*.idsig
+*.apk
+*.dex
+preview.png
