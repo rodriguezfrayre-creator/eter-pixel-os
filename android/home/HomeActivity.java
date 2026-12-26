@@ -33,7 +33,7 @@ abstract class NotebookActivity extends Activity {
     private static final String[] BUILTINS={"original","marea","neon","ocaso","aura","ruinas"};
     private static final String[] TITLES={"Sailfish","Marea","Neón","Ocaso","Aura","Ruinas"};
     private final String[] modes={"Auto","Claro","Oscuro","Más oscuro"};
-    private final String[] pages={"Inicio","Apps","Control","Swarm"};
+    private final String[] pages={"Inicio","Apps","Control","Servicios"};
     final HashMap<String,TextView> fields=new HashMap<>();
     final HashMap<String,Bitmap> images=new HashMap<>();
     // Only the cropped portrait and a small record sleeve survive panel dismissal.
@@ -56,6 +56,13 @@ abstract class NotebookActivity extends Activity {
     private final Map<String,TextView> barFields=new HashMap<>();
     private static final int DOCK=-1;
     private long movingUntil;
+    private static JSONObject recentStatus,recentMedia;
+    private static final Map<String,Typeface> fonts=new HashMap<>();
+    private boolean touching;
+    private void warmUp(View v){
+        if(v.isAttachedToWindow()&&v.getWidth()>0&&!touching&&active&&SystemClock.uptimeMillis()>=movingUntil)
+            Motion.prepare(v);
+    }
     private FrameLayout viewport;
     private LinearLayout leaf;
     private int shownPage=-1,shownTab,shownMode,shownPaper;
@@ -68,15 +75,14 @@ abstract class NotebookActivity extends Activity {
     private final Set<String> pending=new HashSet<>();
     private int stride,step;
     private ImageView centerCard,avatarView,albumView;
-    private LinearLayout allApps;
-    private int appInk,appSoft;
-    JSONObject status=new JSONObject(),swarm=new JSONObject(),media=new JSONObject();
+
+    JSONObject status=new JSONObject(),media=new JSONObject();
     Paper t;
     int page=0,back=0,selected=0,choice=0,mode,raw;
     float density,downX,downY;
     boolean folded,active,tracking,ignoreSwipe,loading;
     private EditText search;
-    private ScrollView results;
+    private ListView results;
     SeekBar brightness,volume;
     AudioManager audio;
     private final Locale es=new Locale("es","MX");
@@ -98,6 +104,8 @@ abstract class NotebookActivity extends Activity {
         try {
             art=createPackageContext("os.eter.wall",0).getAssets();
         }catch(PackageManager.NameNotFoundException ignored){}
+        if(recentStatus!=null)status=recentStatus;
+        if(recentMedia!=null)media=recentMedia;
         raw=Paper.baseColor(this);
         mode=prefs.getInt("mode",0);
         catalog();
@@ -115,7 +123,7 @@ abstract class NotebookActivity extends Activity {
         if(portrait==null)io.execute(()->{
             Artwork saved=savedAvatar();
             if(saved==null)return;
-            Bitmap avatar=saved.crop(512,512);
+            Bitmap avatar=saved.crop(512,512);avatar.prepareToDraw();
             main.post(()->{
                 if(isDestroyed())return;
                 if(portrait==null)portrait=avatar;
@@ -152,7 +160,7 @@ abstract class NotebookActivity extends Activity {
         }
     }
     final BroadcastReceiver packages=new BroadcastReceiver(){
-        @Override public void onReceive(Context c,Intent i){apps.clear();allApps=null;
+        @Override public void onReceive(Context c,Intent i){apps.clear();
             if(page!=1&&sheets.containsKey(1))viewport.removeView(sheets.remove(1).view);
             if(page==1)scan();}
     };
@@ -165,10 +173,12 @@ abstract class NotebookActivity extends Activity {
         if(!panel()&&mode!=prefs.getInt("mode",0)){
             mode=prefs.getInt("mode",0);t=paper(page==4?choice:selected);build();
         }
-        active=true;tick.run();refresh();
-        if(!panel())schedulePages();
+        active=true;tick.run();
+        if(panel())main.postDelayed(poll,Motion.OPEN+180);else refresh();
+        if(!panel()){schedulePages();if(nfc==null)nfc=new NfcBridge(this);nfc.enable();}
     }
-    @Override protected void onPause(){active=false;main.removeCallbacks(preparePage);main.removeCallbacks(tick);main.removeCallbacks(poll);super.onPause();}
+    NfcBridge nfc;
+    @Override protected void onPause(){if(nfc!=null)nfc.disable();active=false;main.removeCallbacks(preparePage);main.removeCallbacks(tick);main.removeCallbacks(poll);super.onPause();}
     @Override protected void onDestroy(){if(!panel())unregisterReceiver(packages);io.shutdown();main.removeCallbacksAndMessages(null);super.onDestroy();}
     @Override protected void onNewIntent(Intent i){
         super.onNewIntent(i);
@@ -182,7 +192,9 @@ abstract class NotebookActivity extends Activity {
         else {folded=true;build();}
     }
     int dp(float n){return Math.round(density*n);}
-    Typeface font(String file){return Typeface.createFromAsset(getAssets(),file);}
+    Typeface font(String file){
+        return fonts.computeIfAbsent(file,key->Typeface.createFromAsset(getAssets(),key));
+    }
     static String read(InputStream in)throws IOException{
         try(BufferedReader br=new BufferedReader(new InputStreamReader(in,StandardCharsets.UTF_8))){
             StringBuilder out=new StringBuilder();String line;
@@ -228,10 +240,9 @@ abstract class NotebookActivity extends Activity {
         if(!active)return;
         refreshed=SystemClock.elapsedRealtime();
         main.removeCallbacks(poll);main.postDelayed(poll,60000);
-        request("status",null,j->{status=j;update();});
-        if(page==0||page==3){
-            if(!panel())request("swarm",null,j->{swarm=j;update();});
-            request("media",null,j->{media=j;update();});
+        request("status",null,j->{recentStatus=status=j;update();});
+        if(page==0||folded||panel()){
+            request("media",null,j->{recentMedia=media=j;update();});
         }
     }
     void go(int n){
@@ -248,7 +259,7 @@ abstract class NotebookActivity extends Activity {
         page=n;folded=false;
         if(n==4)choice=selected;
         build();
-        if(n<4&&(SystemClock.elapsedRealtime()-refreshed>5000||((n==0||n==3)&&swarm.length()==0)))refresh();
+        if(n<4&&SystemClock.elapsedRealtime()-refreshed>5000)refresh();
     }
     LinearLayout line(boolean vertical){
         LinearLayout l=new LinearLayout(this);l.setOrientation(vertical?1:0);l.setGravity(Gravity.CENTER_VERTICAL);
@@ -313,15 +324,16 @@ abstract class NotebookActivity extends Activity {
     }
     @Override public void onTrimMemory(int level){
         super.onTrimMemory(level);
-        if(level>=TRIM_MEMORY_UI_HIDDEN&&viewport!=null){
+        if((level>=TRIM_MEMORY_BACKGROUND||level==TRIM_MEMORY_RUNNING_CRITICAL)&&viewport!=null){
+            leaf.setLayerType(View.LAYER_TYPE_NONE,null);
             for(int n:new ArrayList<>(sheets.keySet())){
                 if(n==page||n==DOCK)continue;
                 viewport.removeView(sheets.remove(n).view);
             }
         }
-        if(level>=TRIM_MEMORY_UI_HIDDEN&&page!=4){
+        if((level>=TRIM_MEMORY_BACKGROUND||level==TRIM_MEMORY_RUNNING_CRITICAL)&&page!=4){
             for(int i=0;i<ids.length;i++)if(i!=selected)images.remove(ids[i]);
-            if(page!=1){apps.clear();allApps=null;}previews.evictAll();
+            if(page!=1){apps.clear();}previews.evictAll();
         }
     }
     private void backdrop(){
@@ -361,6 +373,7 @@ abstract class NotebookActivity extends Activity {
         root.setBackgroundColor(t.paper);
         backdrop();
         render();
+        if(swap||slide)movingUntil=SystemClock.uptimeMillis()+Motion.OPEN;
         if(slide){
             slideCards(previous);
         }else if(swap){
@@ -471,7 +484,7 @@ abstract class NotebookActivity extends Activity {
         final Map<String,TextView> bindings=new HashMap<>(fields);
         final SeekBar light=brightness,sound=volume;
         final EditText query=search;
-        final ScrollView list=results;
+        final ListView list=results;
         final ImageView avatar=avatarView,album=albumView;
         Sheet(LinearLayout view){this.view=view;}
         void bind(){
@@ -479,8 +492,8 @@ abstract class NotebookActivity extends Activity {
             body=rows;brightness=light;volume=sound;search=query;results=list;
             avatarView=avatar;albumView=album;
             if(view!=dock)leaf=view;
-            if(avatar!=null)avatar.setImageBitmap(images.get("avatar"));
-            if(album!=null)album.setImageBitmap(images.get(ids[selected]));
+            if(avatar!=null&&avatar.getDrawable()==null)avatar.setImageBitmap(images.get("avatar"));
+            if(album!=null&&album.getDrawable()==null)album.setImageBitmap(images.get(ids[selected]));
         }
     }
     private void createSheet(int n){
@@ -492,7 +505,7 @@ abstract class NotebookActivity extends Activity {
         LinearLayout head=line(false);
         if(n>3)button(head,"\ue5c4","Volver",()->go(back),38);
         add(head,text("✦ .eter",display,23,t.ink),84,44);divider(head,17);space(head,10);
-        TextView context=field("context",text("",ui,14,t.ink));tap(context,"Servidores",()->go(3));add(head,context,0,44,1);
+        TextView context=field("context",text("",ui,14,t.ink));tap(context,"Servicios",()->go(3));add(head,context,0,44,1);
         button(head,"\uf8c7","Energía",()->go(5),42);
         button(head,"\ue8b8","Ajustes",()->open(new Intent(Settings.ACTION_SETTINGS)),39);
         add(sheet,head,-1,46);rule(sheet);
@@ -519,24 +532,29 @@ abstract class NotebookActivity extends Activity {
     // One finite pass, one sibling per idle turn. Never build a background page
     // while the finger is down, the keyboard is open or a transition is running.
     private final Runnable preparePage=()->{
-        if(!active||viewport==null||page==6||tracking||dragAxis!=0||page==1)return;
+        if(!active||viewport==null||page==6||tracking||touching||dragAxis!=0||page==1||folded)return;
         if(SystemClock.uptimeMillis()<movingUntil){schedulePages();return;}
         for(int n:new int[]{2,0,3,1}){
             if(sheets.containsKey(n))continue;
             if(n==1&&apps.isEmpty()){scan();return;}
-            Sheet current=sheets.get(folded?DOCK:page);
+            Sheet current=sheets.get(page);
             createSheet(n);current.bind();
+            if(n==2&&page==0)warmUp(leaf);
+            View sibling=sheets.get(n).view;
+            Motion.onLayout(sibling,()->sibling.post(()->warmUp(sibling)));
             schedulePages();return;
         }
     };
     private void schedulePages(){
         main.removeCallbacks(preparePage);
-        if(viewport!=null&&active)main.postDelayed(preparePage,85);
+        if(viewport!=null&&active&&!touching&&!folded)
+            main.postAtTime(preparePage,Math.max(SystemClock.uptimeMillis()+85,movingUntil));
     }
     private void selectTab(int next){
         if(next==shownTab)return;
         barView.moveTo(next);
         for(int i=0;i<4;i++){
+            if(i!=next&&i!=shownTab)continue;
             boolean selected=i==next;
             tabs[i].setTypeface(selected?bold:ui);tabs[i].setTextColor(selected?t.em:t.ink);
             ((View)tabs[i].getParent()).setSelected(selected);
@@ -551,7 +569,10 @@ abstract class NotebookActivity extends Activity {
         int tab=page<4?page:back;
         boolean turn=shownPage!=page;
         boolean folding=shownFold!=folded;
-        if(!turn&&!folding){settle();return;}
+        if(!turn&&!folding){
+            if(page==1&&search!=null&&search.length()>0)search.setText("");
+            settle();return;
+        }
         movingUntil=SystemClock.uptimeMillis()+Motion.OPEN;
         LinearLayout previous=leaf;
         View paper=cover;
@@ -566,7 +587,10 @@ abstract class NotebookActivity extends Activity {
         }
         cover=page==0?shortCover:tallCover;
         book.animate().cancel();cover.animate().cancel();
-        if(cover!=paper){paper.animate().cancel();paper.setVisibility(View.INVISIBLE);}
+        if(cover!=paper){
+            paper.animate().cancel();paper.setVisibility(View.INVISIBLE);
+            if(folding)cover.setTranslationY(book.getTranslationY());
+        }
         cover.setVisibility(View.VISIBLE);book.setVisibility(View.VISIBLE);
         leaf.animate().cancel();leaf.setVisibility(View.VISIBLE);
         if(folding){
@@ -579,8 +603,8 @@ abstract class NotebookActivity extends Activity {
             if(!folded&&book.getTranslationY()==0){cover.setTranslationY(distance);book.setTranslationY(distance);}
             int ms=folded?Motion.CLOSE:Motion.OPEN;
             float dest=folded?distance:0;
-            Motion.to(cover,ms).translationY(dest).start();
-            Motion.to(book,ms).translationY(dest).withEndAction(()->{
+            Motion.to(cover,ms).translationY(dest).setInterpolator(folded?Motion.OUT:Motion.EASE).start();
+            Motion.to(book,ms).translationY(dest).setInterpolator(folded?Motion.OUT:Motion.EASE).withEndAction(()->{
                 if(current!=cover)return;
                 if(folded){book.setVisibility(View.INVISIBLE);cover.setVisibility(View.INVISIBLE);}
                 else dock.setVisibility(View.INVISIBLE);
@@ -616,20 +640,17 @@ abstract class NotebookActivity extends Activity {
     void update(){update(page);}
     private void update(int n){
         clock();
-        boolean wifi=status.optBoolean("wifi"),online=status.optBoolean("swarm");
+        boolean wifi=status.optBoolean("wifi");
         put("wifi",wifi?"\ue63e":"\ue648");put("cell",status.optBoolean("charging")?"\ue1a3":"\uf0a0");
         put("pct",status.has("battery")?status.optInt("battery")+"%":"—");
-        String[] ctx={online?"Swarm en línea":"Swarm inactivo","Android",wifi?"Wi-Fi activo":"Sin Wi-Fi","Servidores","","Energía","Perfil"};
+        String[] ctx={"Inicio","Android",wifi?"Wi-Fi activo":"Sin Wi-Fi","Pixel · 24/7","","Energía","Perfil"};
         put("context","•  "+ctx[n]);
-        int pending=swarm.optInt("pending");
-        String summary=!online?"Sin conexión":pending>0?pending+(pending==1?" aprobación pendiente":" aprobaciones pendientes"):
-            swarm.optBoolean("busy")?"Misión en curso":swarm.has("total")?swarm.optInt("online")+" de "+swarm.optInt("total")+" con sesión":"En línea";
-        put("swarm",summary);put("cameras","go2rtc · "+(status.optBoolean("cameras")?"En línea":"Sin conexión"));
-        put("ssh",status.optBoolean("ssh")?"SSH en línea":"SSH inactivo");
+        if(n==0||n==3)updateServices();
         put("title",media.optString("title","Tu música"));
         put("artist",media.optString("artist","Sin reproducción"));
         put("play",media.optBoolean("playing")?"\ue034":"\ue037");
-        for(String k:new String[]{"ip","uptime","storage","load","version"})put(k,status.optString(k,"—"));
+        for(String k:new String[]{"ip","uptime","storage"})put(k,status.optString(k,"—"));
+        put("version","Debian "+status.optString("version","—"));
         put("ram",status.optString("ram_pct","—")+" %");
         put("battery",status.optString("battery","—")+" %"+(status.optBoolean("limited80")?" · En pausa":status.optBoolean("charging")?" · Cargando":""));
         if(brightness!=null&&!tracking)brightness.setProgress(brightnessNow());
@@ -692,10 +713,12 @@ abstract class NotebookActivity extends Activity {
     }
     void home(){
         mast();space(body,5);
-        LinearLayout s=line(false);s.setBackground(bg(t.wash,t.line,12));
-        add(s,icon("\uf387",38,t.em),58,50);add(s,desc("swarm","Swarm",20),0,52,1);
-        TextView review=center(text("Revisar",bold,14,t.em));review.setBackground(bg(t.paper,t.em,20));
-        add(s,review,83,36);space(s,11);tap(s,"Revisar Swarm",()->go(3));add(body,s,-1,61);
+        LinearLayout links=line(false);
+        links.setBackground(bg(t.wash,t.line,12));
+        shortcut(links,"\ue04b","Cámaras","cameraHome",()->openService(CAMERA_URL));
+        divider(links,35);
+        shortcut(links,"\ue8ad","Recetas","recipeHome",()->go(3));
+        add(body,links,-1,61);
         space(body,10);add(body,player(),-1,76);space(body,10);
         jump("\ue9b0","Abrir aplicaciones",()->go(1));space(body,4);
         jump("\ue429","Controles del sistema",()->go(2));
@@ -721,7 +744,7 @@ abstract class NotebookActivity extends Activity {
             final int n=i;TextView v=icon(glyphs[i],22,i==1?t.onAccent:t.onSoft);
             if(i==1){field("play",v);v.setBackground(bg(t.accent,0,18));}
             tap(v,new String[]{"Anterior","Reproducir o pausar","Siguiente"}[i],()->request("media",json("key",keys[n]),j->{
-                media=j;update();if(!j.optBoolean("active"))toast("Sin reproductor activo");}));
+                recentMedia=media=j;update();if(!j.optBoolean("active"))toast("Sin reproductor activo");}));
             add(transport,v,i==1?34:38,i==1?34:40);
         }
         add(p,transport,-2,41);space(p,8);return p;
@@ -759,7 +782,7 @@ abstract class NotebookActivity extends Activity {
                 if(!pkg.contains("webviewkiosk")&&seen.add(pkg))list.add(new App(r,pm));
             }
             Collator collator=Collator.getInstance(es);list.sort((a,b)->collator.compare(a.name,b.name));
-            main.post(()->{loading=false;apps.clear();allApps=null;apps.addAll(list);if(page==1&&search!=null)filter();else if(!list.isEmpty())schedulePages();});
+            main.post(()->{loading=false;apps.clear();apps.addAll(list);if(page==1&&search!=null)filter();else if(!list.isEmpty())schedulePages();});
         });
     }
     void drawer(){
@@ -771,80 +794,159 @@ abstract class NotebookActivity extends Activity {
         search.setSingleLine();search.setHint("Buscar aplicaciones…");search.setTextColor(t.ink);search.setHintTextColor(t.muted);
         search.setBackground(null);search.setPadding(0,0,0,0);search.setImeOptions(2);
         add(bar,search,0,44,1);button(bar,"\ue5cd","Limpiar",()->search.setText(""),44);add(body,bar,-1,46);
-        results=new ScrollView(this);space(body,8);add(body,results,-1,0,1);
+        results=new ListView(this);results.setDivider(null);results.setVerticalScrollBarEnabled(false);
+        results.setSelector(android.R.color.transparent);space(body,8);add(body,results,-1,0,1);
+        results.setAdapter(new AppRows());
         search.addTextChangedListener(new TextWatcher(){
             public void beforeTextChanged(CharSequence s,int a,int b,int c){}
-            public void onTextChanged(CharSequence s,int a,int b,int c){filter();}
+            public void onTextChanged(CharSequence s,int a,int b,int c){if(search!=null&&search.getText()==s)filter();}
             public void afterTextChanged(Editable s){}
         });
         if(apps.isEmpty())scan();filter();
     }
     String plain(String s){return Normalizer.normalize(s,Normalizer.Form.NFD).replaceAll("\\p{M}","").toLowerCase(es);}
+    private final class AppRows extends BaseAdapter {
+        final List<App> matches=new ArrayList<>();
+        boolean pinned;
+        public int getCount(){return matches.isEmpty()?1:matches.size()+(pinned?1:0);}
+        public App getItem(int i){return matches.get(i-(pinned?1:0));}
+        public long getItemId(int i){return i;}
+        public int getViewTypeCount(){return 3;}
+        public int getItemViewType(int i){return matches.isEmpty()?2:i==0&&pinned?1:0;}
+        public View getView(int i,View recycled,ViewGroup parent){
+            if(matches.isEmpty()){
+                TextView empty=center(text(loading?"Buscando…":"Sin resultados",ui,15,t.muted));
+                empty.setHeight(dp(80));return empty;
+            }
+            if(i==0&&pinned){
+                if(recycled!=null)return recycled;
+                LinearLayout top=line(true),pins=line(false);
+                for(String pkg:new String[]{"com.android.chrome","com.android.documentsui","com.termux","com.android.settings"}){
+                    for(App a:matches)if(a.pkg.equals(pkg)){
+                        LinearLayout pin=line(true);pin.setGravity(Gravity.CENTER);pin.setBackground(bg(t.paper,t.line,12));
+                        ImageView im=new ImageView(NotebookActivity.this);
+                        Drawable.ConstantState icon=a.icon.getConstantState();
+                        im.setImageDrawable(icon==null?a.icon:icon.newDrawable());
+                        add(pin,im,28,28);space(pin,3);add(pin,center(text(pkg.endsWith("settings")?"Ajustes":a.name,ui,12,t.ink)),-1,18);
+                        tap(pin,a.name,()->launch(pkg));if(pins.getChildCount()>0)space(pins,7);add(pins,pin,0,61,1);
+                    }
+                }
+                add(top,pins,-1,65);space(top,5);return top;
+            }
+            App a=getItem(i);
+            boolean first=i==(pinned?1:0);
+            String letter=a.name.substring(0,1).toUpperCase(es);
+            boolean group=first||!letter.equals(getItem(i-1).name.substring(0,1).toUpperCase(es));
+            Row row=recycled==null?new Row():(Row)recycled.getTag();
+            row.bind(a,first,group?letter:"",pinned);
+            return row.item;
+        }
+    }
+    private void launchApp(App a){
+        open(Intent.makeMainActivity(a.component).addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
+    }
+    private final class Row {
+        final LinearLayout item=line(true),cell=line(false);
+        final TextView initial=center(text("",display,14,t.em)),name=text("",ui,16,t.ink),
+            pkg=text("",mono,10,t.muted),arrow=icon("\ue31b",18,t.em);
+        final ImageView logo=new ImageView(NotebookActivity.this);
+        App app;
+        Row(){
+            item.setTag(this);
+            LinearLayout row=line(false),title=line(true);
+            rule(item);add(item,row,-1,51);
+            add(row,initial,26,51);divider(row,51);space(row,4);
+            space(cell,10);add(cell,logo,30,30);space(cell,11);
+            add(title,name,-1,23);add(title,pkg,-1,16);
+            add(cell,title,0,49,1);add(cell,arrow,35,45);add(row,cell,0,47,1);
+            tap(item,"",()->launchApp(app));
+        }
+        void bind(App a,boolean first,String letter,boolean pins){
+            app=a;item.setContentDescription(a.name);
+            item.getChildAt(0).setVisibility(letter.isEmpty()?View.GONE:View.VISIBLE);
+            initial.setText(letter);name.setText(a.name);
+            pkg.setVisibility(pins?View.GONE:View.VISIBLE);pkg.setText(a.pkg);
+            arrow.setVisibility(first?View.VISIBLE:View.GONE);
+            cell.setBackground(first?bg(t.soft,0,10):null);logo.setImageDrawable(a.icon);
+        }
+    }
     void filter(){
         String q=plain(search.getText().toString().trim());
-        results.removeAllViews();results.scrollTo(0,0);
-        if(q.isEmpty()&&allApps!=null&&appInk==t.ink&&appSoft==t.soft){
-            if(allApps.getParent()!=null)((ViewGroup)allApps.getParent()).removeView(allApps);
-            results.addView(allApps,-1,-2);put("count",String.valueOf(apps.size()));
-            search.setOnEditorActionListener((v,action,e)->{
-                if(!apps.isEmpty())open(Intent.makeMainActivity(apps.get(0).component).addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
-                return true;
-            });
-            return;
-        }
-        LinearLayout list=line(true);results.addView(list,-1,-2);
-        if(q.isEmpty()&&!apps.isEmpty()){allApps=list;appInk=t.ink;appSoft=t.soft;}
-        if(q.isEmpty()){
-            LinearLayout pins=line(false);
-            for(String pkg:new String[]{"com.android.chrome","com.android.documentsui","com.termux","com.android.settings"}){
-                for(App a:apps)if(a.pkg.equals(pkg)){
-                    LinearLayout pin=line(true);pin.setGravity(Gravity.CENTER);pin.setBackground(bg(t.paper,t.line,12));
-                    ImageView im=new ImageView(this);im.setImageDrawable(a.icon.getConstantState().newDrawable());
-                    add(pin,im,28,28);space(pin,3);add(pin,center(text(pkg.endsWith("settings")?"Ajustes":a.name,ui,12,t.ink)),-1,18);
-                    tap(pin,a.name,()->launch(pkg));if(pins.getChildCount()>0)space(pins,7);add(pins,pin,0,61,1);
-                }
-            }
-            add(list,pins,-1,65);space(list,5);
-        }
-        search.setOnEditorActionListener(null);
-        int count=0;String last="";
-        for(App a:apps){
-            if(!plain(a.name+" "+a.pkg).contains(q))continue;
-            String letter=a.name.substring(0,1).toUpperCase(es);
-            if(!letter.equals(last))rule(list);
-            LinearLayout row=line(false);add(row,center(text(letter.equals(last)?"":letter,display,14,t.em)),26,51);
-            divider(row,51);space(row,4);LinearLayout cell=line(false);if(count==0)cell.setBackground(bg(t.soft,0,10));
-            space(cell,10);ImageView im=new ImageView(this);im.setImageDrawable(a.icon);add(cell,im,30,30);space(cell,11);
-            LinearLayout title=line(true);add(title,text(a.name,ui,16,t.ink),-1,23);
-            if(!q.isEmpty())add(title,text(a.pkg,mono,10,t.muted),-1,16);
-            add(cell,title,0,49,1);if(count==0)add(cell,icon("\ue31b",18,t.em),35,45);
-            add(row,cell,0,47,1);
-            Runnable launch=()->open(Intent.makeMainActivity(a.component).addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
-            tap(row,a.name,launch);add(list,row,-1,51);
-            if(count++==0)search.setOnEditorActionListener((v,action,e)->{launch.run();return true;});
-            last=letter;
-        }
-        if(count==0)add(list,center(text(loading?"Buscando…":"Sin resultados",ui,15,t.muted)),-1,80);
-        put("count",String.valueOf(count));
+        AppRows rows=(AppRows)results.getAdapter();
+        rows.pinned=q.isEmpty();rows.matches.clear();
+        for(App a:apps)if(rows.pinned||plain(a.name+" "+a.pkg).contains(q))rows.matches.add(a);
+        rows.notifyDataSetChanged();results.setSelection(0);
+        search.setOnEditorActionListener((v,action,e)->{
+            if(rows.matches.isEmpty())return false;
+            launchApp(rows.matches.get(0));return true;
+        });
+        put("count",String.valueOf(rows.matches.size()));
     }
     void info(String label,String key){
         rule(body);LinearLayout row=line(false);add(row,text(label,ui,14,t.muted),0,38,1);
         add(row,field(key,text("",mono,13,t.ink)),-2,38);add(body,row,-1,37);
     }
-    void servers(){
-        LinearLayout h=line(false);add(h,text("Servidores",display,25,t.ink),0,50,1);
-        add(h,text("Pixel · 24/7",mono,13,t.muted),-2,46);add(body,h,-1,59);
-        String[] labels={".eter Swarm","Cámaras","Debian 12"},icons={"\uf387","\ue04b","\ueb8e"},keys={"swarm","cameras","ssh"};
-        int[] ports={7700,1984,2222};
-        for(int i=0;i<3;i++){
-            rule(body);LinearLayout row=line(false);add(row,icon(icons[i],33,t.em),49,60);space(row,6);
-            add(row,desc(keys[i],labels[i],19),0,55,1);add(row,text(":"+ports[i],mono,14,t.ink),-2,50);
-            add(row,icon("\ue5cc",22,t.muted),28,50);int port=ports[i];
-            tap(row,labels[i],()->{if(port==2222)post("launch-linux","app","debian");
-                else open(new Intent(Intent.ACTION_VIEW,Uri.parse("http://127.0.0.1:"+port)).setPackage("com.android.chrome"));});
-            add(body,row,-1,65);
+    private static final String CAMERA_URL="http://127.0.0.1:7800";
+    private static final String QUEUE_URL="http://127.0.0.1:631/printers/HP_Recetas";
+
+    private void openService(String url){
+        open(new Intent(Intent.ACTION_VIEW,Uri.parse(url)).setPackage("com.android.chrome"));
+    }
+    private void updateServices(){
+        String camera=status.isNull("cameras")?"—":status.optBoolean("cameras")?"En línea":"Sin conexión";
+        String bridge=status.isNull("bridge")?"—":status.optBoolean("bridge")?"Activo":"Inactivo";
+        String printer;
+        switch(status.optString("printer")){
+            case "idle": printer="Lista";break;
+            case "printing": printer="Imprimiendo";break;
+            case "stopped": printer="En pausa";break;
+            case "rejecting": printer="Cola cerrada";break;
+            case "offline": printer="Sin conexión";break;
+            default: printer="—";
         }
-        space(body,11);LinearLayout tools=line(false);
+        String summary=status.isNull("bridge")?"—":!status.optBoolean("bridge")?"Sin puente":
+            "idle".equals(status.optString("printer"))?"Disponible":printer;
+        put("cameraHome",camera);
+        put("recipeHome",summary);
+        put("cameras",camera);
+        put("bridge",bridge);
+        put("printer",printer);
+        put("jobs",status.isNull("printer_jobs")?"—":status.optString("printer_jobs"));
+    }
+    private void shortcut(LinearLayout parent,String glyph,String title,String key,Runnable click){
+        LinearLayout row=line(false);
+        add(row,icon(glyph,26,t.em),46,50);
+        add(row,desc(key,title,18),0,49,1);
+        tap(row,title,click);add(parent,row,0,59,1);
+    }
+    private void serviceRow(String glyph,String title,String detail,String action,String url){
+        LinearLayout row=line(false);
+        add(row,icon(glyph,31,t.em),46,56);space(row,5);
+        LinearLayout copy=line(true);
+        add(copy,text(title,display,20,t.ink),-1,26);
+        add(copy,text(detail,ui,13,t.muted),-1,21);
+        add(row,copy,0,55,1);
+        TextView button=center(text(action,bold,14,t.onSoft));
+        button.setBackground(bg(t.soft,t.line,19));
+        add(row,button,77,38);space(row,3);
+        tap(row,action+" · "+title,()->openService(url));add(body,row,-1,64);
+    }
+    void servers(){
+        LinearLayout heading=line(false);
+        add(heading,text("Servicios",display,26,t.ink),0,54,1);
+        TextView version=field("version",center(text("",mono,13,t.em)));
+        tap(version,"Abrir Debian",()->post("launch-linux","app","debian"));
+        add(heading,version,-2,46);add(body,heading,-1,54);
+        rule(body);
+        serviceRow("\ue04b","Cámaras","3 Tapo · go2rtc","Abrir",CAMERA_URL);
+        info("Panel local  ·  :7800","cameras");
+        rule(body);
+        serviceRow("\ue8ad","Recetas","WhatsApp · Impresora","Ver cola",QUEUE_URL);
+        info("whatsapp-recetas","bridge");
+        info("HP_Recetas","printer");
+        info("Trabajos en cola","jobs");
+        rule(body);
+        space(body,9);LinearLayout tools=line(false);
         String[] toolsList={"btop","desktop","termux"};
         for(int i=0;i<3;i++){
             String key=toolsList[i];LinearLayout item=line(true);item.setGravity(Gravity.CENTER);item.setBackground(bg(t.paper,t.line,12));
@@ -853,8 +955,8 @@ abstract class NotebookActivity extends Activity {
             add(item,center(text(label,ui,14,t.ink)),-1,22);tap(item,label,()->post("launch-linux","app",key));
             if(i>0)space(tools,8);add(tools,item,0,68,1);
         }
-        add(body,tools,-1,68);space(body,12);
-        info("IP local","ip");info("Tiempo activo","uptime");info("Carga media · 1 min","load");info("Debian · ARM64","version");
+        add(body,tools,-1,68);space(body,8);
+        info("IP local","ip");info("Tiempo activo","uptime");
     }
     int brightnessNow(){
         return Settings.System.getInt(getContentResolver(),Settings.System.SCREEN_BRIGHTNESS,status.optInt("brightness",128));
@@ -1144,11 +1246,20 @@ abstract class NotebookActivity extends Activity {
                 return;
             }
             if(i<BUILTINS.length)sample(img,i);
+            img.prepareToDraw();
+            float factor=Math.min(1,180f/Math.min(img.getWidth(),img.getHeight()));
+            Bitmap small=Bitmap.createScaledBitmap(img,Math.round(img.getWidth()*factor),Math.round(img.getHeight()*factor),true);
+            small.prepareToDraw();
             main.post(()->{
                 if(isDestroyed())return;
                 decoding.remove(i);
                 if(i>=ids.length||!id.equals(ids[i])||(i!=selected&&(page!=4||i!=choice)))return;
                 images.put(id,img);
+                if(i==selected){
+                    sleeve=small;sleeveIndex=i;
+                    Sheet mini=sheets.get(DOCK);
+                    if(mini!=null&&mini.album!=null)mini.album.setImageBitmap(small);
+                }
                 if((page==4?choice:selected)==i){
                     t=paper(i);
                     backdrop();
@@ -1312,6 +1423,10 @@ abstract class NotebookActivity extends Activity {
         int action=e.getActionMasked();
         if(action==MotionEvent.ACTION_DOWN){
             downX=x;downY=y;ignoreSwipe=false;dragAxis=0;
+            touching=true;main.removeCallbacks(preparePage);
+        }
+        if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL){
+            touching=false;schedulePages();
         }
         if(tracking||e.getPointerCount()>1)ignoreSwipe=true;
         float dx=x-downX,dy=y-downY;

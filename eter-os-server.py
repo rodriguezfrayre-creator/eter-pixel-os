@@ -9,10 +9,12 @@ import re
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import threading
 import time
 import urllib.parse
+import nfc_api
 
 PORT = 8090
 BASE = Path(__file__).resolve().parent
@@ -91,38 +93,126 @@ def sound_info():
                 maximum=int(maximum[1]) if maximum else 15)
 
 
-@cached(30)
-def services():
-    status = {}
-    for key, port in (("swarm", 7700), ("cameras", 1984), ("ssh", 2222)):
+CAMERA_URL = "http://127.0.0.1:7800"
+PRINTER_PATH = "/printers/HP_Recetas"
+PRINTER_URL = "http://127.0.0.1:631" + PRINTER_PATH
+BRIDGE_SCRIPT = b"/opt/whatsapp-recetas/bridge/index.js"
+_bridge_pid = None
+
+
+def bridge_running():
+    """Validate the cached PID. Only inspect Node arguments on discovery."""
+    global _bridge_pid
+
+    def matches(pid):
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=.35):
-                status[key] = True
+            base = "/proc/" + pid
+            if os.path.basename(os.readlink(base + "/exe")) != "node":
+                return False
+            with open(base + "/cmdline", "rb") as cmd:
+                return BRIDGE_SCRIPT in cmd.read(4096).split(b"\0")[1:]
         except OSError:
-            status[key] = False
-    return status
+            return False
 
-
-@cached(30)
-def swarm_summary():
-    # Misma proyección que Squad.js. No reenviar mensajes ni configuración.
-    conn = http.client.HTTPConnection("127.0.0.1", 7700, timeout=1.5)
+    if _bridge_pid and matches(_bridge_pid):
+        return True
     try:
-        conn.request("GET", "/api/state")
-        response = conn.getresponse()
-        if response.status != 200:
-            return {}
-        data = json.loads(response.read(2**21))
-        agents = [a for a in data.get("slots", []) + data.get("external_units", []) if a]
-        online = sum(((a.get("runtime") or {}).get("auth") or {}).get(
-            "logged_in", a.get("logged_in")) is True for a in agents)
-        flow = data.get("orchestration") or {}
-        pending = len(data.get("pending_approvals") or []) or int(flow.get("state") == "WAITING_APPROVAL")
-        return dict(total=len(agents), online=online, pending=pending, busy=bool(flow.get("busy")))
-    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError):
-        return {}
+        with os.scandir("/proc") as processes:
+            _bridge_pid = next((p.name for p in processes if p.name.isdigit() and matches(p.name)), None)
+    except OSError:
+        return None
+    return _bridge_pid is not None
+
+
+def camera_panel():
+    # Only check the public entry point. No session, stream or snapshot.
+    conn = http.client.HTTPConnection("127.0.0.1", 7800, timeout=.6)
+    try:
+        conn.request("GET", "/")
+        with conn.getresponse() as response:
+            return response.status == 200
+    except (OSError, http.client.HTTPException):
+        return False
     finally:
         conn.close()
+
+
+def ipp_request():
+    # IPP 1.1 Get-Printer-Attributes. No jobs, document names or users.
+    def field(value):
+        return struct.pack(">H", len(value)) + value
+
+    def attr(tag, name, value):
+        return bytes([tag]) + field(name) + field(value)
+
+    return (struct.pack(">BBHIB", 1, 1, 0x000b, 1, 0x01)
+            + attr(0x47, b"attributes-charset", b"utf-8")
+            + attr(0x48, b"attributes-natural-language", b"es")
+            + attr(0x45, b"printer-uri", b"ipp://127.0.0.1:631" + PRINTER_PATH.encode())
+            + attr(0x44, b"requested-attributes", b"printer-state")
+            + attr(0x44, b"", b"printer-is-accepting-jobs")
+            + attr(0x44, b"", b"queued-job-count") + b"\x03")
+
+
+def parse_printer(data):
+    _, code, request_id = struct.unpack_from(">HHI", data)
+    if code > 0xff or request_id != 1:
+        return "unknown", None
+    fields = {}
+    pos = 8
+
+    def field():
+        nonlocal pos
+        size, = struct.unpack_from(">H", data, pos)
+        pos += 2 + size
+        if pos > len(data):
+            raise ValueError("IPP truncado")
+        return data[pos-size:pos]
+
+    while pos < len(data):
+        tag = data[pos]
+        pos += 1
+        if tag == 3:
+            state = {3: "idle", 4: "printing", 5: "stopped"}.get(fields.get(b"printer-state"), "unknown")
+            accepting = fields.get(b"printer-is-accepting-jobs")
+            if state != "stopped" and accepting == 0:
+                state = "rejecting"
+            elif state == "idle" and accepting != 1:
+                state = "unknown"
+            return state, fields.get(b"queued-job-count")
+        if tag >= 0x10:
+            name, value = field(), field()
+            if (tag in (0x21, 0x23) and len(value) == 4) or (tag == 0x22 and len(value) == 1):
+                fields[name] = int.from_bytes(value, "big")
+    raise ValueError("IPP incompleto")
+
+
+def printer_status():
+    conn = http.client.HTTPConnection("127.0.0.1", 631, timeout=.7)
+    try:
+        conn.request("POST", PRINTER_PATH, ipp_request(), {"Content-Type": "application/ipp"})
+        with conn.getresponse() as response:
+            if response.status == 200 and response.getheader("Content-Type") == "application/ipp":
+                return parse_printer(response.read(8192))
+    except (OSError, http.client.HTTPException):
+        return "offline", None
+    except (ValueError, struct.error):
+        pass
+    finally:
+        conn.close()
+    return "unknown", None
+
+
+@cached(45)
+def services():
+    printer, jobs = printer_status()
+    status = dict(cameras=camera_panel(), bridge=bridge_running(), printer=printer, printer_jobs=jobs)
+    try:
+        with socket.create_connection(("127.0.0.1", 2222), timeout=.35):
+            status["ssh"] = True
+    except OSError:
+        status["ssh"] = False
+    return status
 
 
 def get_status():
@@ -288,7 +378,7 @@ def action(path, data):
                                    "os.eter.home/.ShadeActivity --ez notifications true"}[data["key"]], check=True)
     elif path == "/api/open-url":
         url = data["url"]
-        if url not in ("http://127.0.0.1:7700", "http://127.0.0.1:1984"):
+        if url not in (CAMERA_URL, PRINTER_URL):
             raise ValueError
         start(f"-a android.intent.action.VIEW -d {url} com.android.chrome")
     elif path == "/api/launch-android":
@@ -360,19 +450,32 @@ class EterHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/wallpapers":
             self.reply(dict(items=WALLS, current=json.loads(_read_txt(SELECTION, '{}')).get("id", "original"),
                             theme=json.loads((ASSETS / "theme.json").read_text())))
-        elif path == "/api/swarm":
-            self.reply(swarm_summary())
         elif path == "/api/sound":
             self.reply(sound_info())
+        elif path == "/api/nfc":
+            self.reply(nfc_api.get_state())
         elif path == "/api/media" and self.client_address[0] == "127.0.0.1":
             self.reply(media_cached())
         else:
             self.send_error(404)
 
     def do_POST(self):
+        client_ip = self.client_address[0]
+        if self.path in ("/api/nfc/arm", "/api/nfc/cancel", "/api/nfc/event"):
+            ok_ip = client_ip == "127.0.0.1" or (self.path != "/api/nfc/event" and client_ip.startswith("192.168."))
+            if not ok_ip or self.headers.get_content_type() != "application/json":
+                return self.reply({"error": "No autorizado para NFC"}, 403)
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(size)) if 0 < size <= 4096 else ({} if size == 0 else None)
+                if not isinstance(data, dict):
+                    raise ValueError
+                return self.reply(nfc_api.handle_post(self.path, data))
+            except (ValueError, TypeError, KeyError):
+                return self.reply({"error": "Payload NFC inválido"}, 400)
         # Solo el launcher local puede ejecutar acciones como root.
         host = self.headers.get("Host")
-        if (self.client_address[0] != "127.0.0.1" or host not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
+        if (client_ip != "127.0.0.1" or host not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
                 or self.headers.get("Origin", "http://" + host) != "http://" + host
                 or self.headers.get_content_type() != "application/json"):
             return self.reply({"error": "Usa el launcher del Pixel"}, 403)

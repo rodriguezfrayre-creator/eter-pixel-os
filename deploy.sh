@@ -4,13 +4,13 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 PIXEL_IP="${PIXEL_IP:-192.168.1.100}"
 cd "$DIR"
-python3 -m py_compile eter-os-server.py
+python3 -m py_compile eter-os-server.py nfc_api.py
 if ! adb get-state >/dev/null 2>&1; then
   if [[ "${1:-}" == "--capture" ]]; then
     echo "La captura real requiere ADB conectado al Pixel" >&2
     exit 1
   fi
-  scp -r -P 2222 eter-os-server.py assets "root@$PIXEL_IP:/opt/eter-os/"
+  scp -r -P 2222 eter-os-server.py nfc_api.py assets "root@$PIXEL_IP:/opt/eter-os/"
   echo "Copia en Debian preparada. Conecta ADB para instalar en Android."
   exit 0
 fi
@@ -19,7 +19,7 @@ echo "[deploy] Pixel 1 · ADB"
 stage=$(adb shell mktemp -d /data/local/tmp/eter.XXXXXX | tr -d '\r')
 [[ "$stage" =~ ^/data/local/tmp/eter\.[a-zA-Z0-9]+$ ]]
 trap 'adb shell "rm -rf $stage"' EXIT
-adb push eter-os-server.py android/Eter.dex android/Edge.dex android/edge/eter-edge.sh android/style.sh assets "$stage/" >/dev/null
+adb push eter-os-server.py nfc_api.py android/Eter.dex android/Edge.dex android/edge/eter-edge.sh android/style.sh assets "$stage/" >/dev/null
 # El shell ADB habitual es uid 2000. Elevar una sola vez y solo si hace falta.
 root=(sh)
 if [[ "$(adb shell id -u | tr -d '\r')" != 0 ]]; then root=(su -c sh); fi
@@ -29,6 +29,9 @@ cd /data/local/eter
 cp -R "$stage/assets" .
 cp "$stage/style.sh" "$stage/Eter.dex" .
 chmod 444 Eter.dex
+cp "$stage/nfc_api.py" nfc_api.new
+chmod 644 nfc_api.new
+mv nfc_api.new nfc_api.py
 cp "$stage/eter-os-server.py" server.new
 chmod 755 server.new
 mv server.new eter-os-server.py
@@ -49,6 +52,10 @@ for app in Wall Home; do
   pkg="os.eter.${app,,}"
   if ! adb shell pm path "$pkg" | grep -q package: || [[ "$(adb shell cat /data/local/tmp/eter-$app.sha 2>/dev/null || true)" != "$hash" ]]; then
     adb install --no-incremental -r "$apk"
+    if [[ "$app" == "Home" ]]; then
+      # Compile this launcher at install time, including code outside the ART profile.
+      adb shell cmd package compile -m speed -f "$pkg"
+    fi
     adb shell "echo $hash > /data/local/tmp/eter-$app.sha"
   fi
 done
