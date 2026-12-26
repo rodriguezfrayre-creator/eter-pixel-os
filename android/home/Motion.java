@@ -44,5 +44,12 @@ final class Motion {
             return false;
         });
     }
+    // Prepare the display list and upload the layer once the actual dimensions
+    // are known. Offscreen leaves stay invisible and cannot receive touches.
+    static void prepare(View v){
+        if(!enabled()||!v.isAttachedToWindow()||!v.isHardwareAccelerated()||v.getWidth()==0||v.getHeight()==0)return;
+        v.setLayerType(View.LAYER_TYPE_HARDWARE,null);
+        v.buildLayer();
+    }
     static boolean enabled(){return ValueAnimator.areAnimatorsEnabled();}
 }
