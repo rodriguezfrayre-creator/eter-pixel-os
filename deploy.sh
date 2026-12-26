@@ -16,10 +16,13 @@ if ! adb get-state >/dev/null 2>&1; then
 fi
 [[ "$(adb shell getprop ro.product.device | tr -d '\r')" == sailfish ]] || { echo "El dispositivo no es sailfish"; exit 1; }
 echo "[deploy] Pixel 1 · ADB"
+# Clave compartida con el PC. Se crea una vez y nunca se imprime.
+token="$HOME/.config/eter/nfc-token"
+[[ -s "$token" ]] || (umask 077; mkdir -p "${token%/*}"; python3 -c 'import secrets; print(secrets.token_hex(32))' > "$token")
 stage=$(adb shell mktemp -d /data/local/tmp/eter.XXXXXX | tr -d '\r')
 [[ "$stage" =~ ^/data/local/tmp/eter\.[a-zA-Z0-9]+$ ]]
 trap 'adb shell "rm -rf $stage"' EXIT
-adb push eter-os-server.py nfc_api.py android/Eter.dex android/Edge.dex android/edge/eter-edge.sh android/style.sh assets "$stage/" >/dev/null
+adb push eter-os-server.py nfc_api.py android/Eter.dex android/Edge.dex android/edge/eter-edge.sh android/style.sh assets "$token" "$stage/" >/dev/null
 # El shell ADB habitual es uid 2000. Elevar una sola vez y solo si hace falta.
 root=(sh)
 if [[ "$(adb shell id -u | tr -d '\r')" != 0 ]]; then root=(su -c sh); fi
@@ -29,6 +32,8 @@ cd /data/local/eter
 cp -R "$stage/assets" .
 cp "$stage/style.sh" "$stage/Eter.dex" .
 chmod 444 Eter.dex
+(umask 077; cat "$stage/nfc-token" > nfc-token.new)
+mv nfc-token.new nfc-token
 cp "$stage/nfc_api.py" nfc_api.new
 chmod 644 nfc_api.new
 mv nfc_api.new nfc_api.py

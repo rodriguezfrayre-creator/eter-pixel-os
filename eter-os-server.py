@@ -401,6 +401,8 @@ def action(path, data):
 
 
 class EterHandler(http.server.BaseHTTPRequestHandler):
+    timeout = 15  # Una petición a medias no retiene el hilo.
+
     def log_message(self, *args):
         pass
 
@@ -453,7 +455,7 @@ class EterHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/sound":
             self.reply(sound_info())
         elif path == "/api/nfc":
-            self.reply(nfc_api.get_state())
+            self.reply(nfc_api.public_state())
         elif path == "/api/media" and self.client_address[0] == "127.0.0.1":
             self.reply(media_cached())
         else:
@@ -461,18 +463,8 @@ class EterHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         client_ip = self.client_address[0]
-        if self.path in ("/api/nfc/arm", "/api/nfc/cancel", "/api/nfc/event"):
-            ok_ip = client_ip == "127.0.0.1" or (self.path != "/api/nfc/event" and client_ip.startswith("192.168."))
-            if not ok_ip or self.headers.get_content_type() != "application/json":
-                return self.reply({"error": "No autorizado para NFC"}, 403)
-            try:
-                size = int(self.headers.get("Content-Length", "0"))
-                data = json.loads(self.rfile.read(size)) if 0 < size <= 4096 else ({} if size == 0 else None)
-                if not isinstance(data, dict):
-                    raise ValueError
-                return self.reply(nfc_api.handle_post(self.path, data))
-            except (ValueError, TypeError, KeyError):
-                return self.reply({"error": "Payload NFC inválido"}, 400)
+        if self.path.startswith("/api/nfc/"):
+            return self.reply(*nfc_api.http(self))
         # Solo el launcher local puede ejecutar acciones como root.
         host = self.headers.get("Host")
         if (client_ip != "127.0.0.1" or host not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}")
@@ -495,5 +487,11 @@ class EterHandler(http.server.BaseHTTPRequestHandler):
             self.reply({"error": "No se pudo completar la acción"}, 503)
 
 
+def wake_for_nfc():
+    # Android 10 solo lee tarjetas con la pantalla encendida, desbloqueada y el launcher delante.
+    run_root("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; am start -n os.eter.home/.HomeActivity")
+
+
 if __name__ == "__main__":
+    nfc_api.wake = wake_for_nfc
     http.server.ThreadingHTTPServer(("0.0.0.0", PORT), EterHandler).serve_forever()

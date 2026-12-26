@@ -4,3 +4,5 @@ android/.signing/
 *.apk
 *.dex
 preview.png
+nfc-token
+nfc-station
